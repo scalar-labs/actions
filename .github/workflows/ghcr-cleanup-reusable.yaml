@@ -1,0 +1,309 @@
+# The names of the workflow and of its job say "list" and "dry run" because nothing is deleted yet.
+# Rename them when the actual deletion is added.
+name: List untagged images (dry run)
+
+# Lists the untagged versions of the given ghcr.io packages of the scalar-labs organization that a
+# cleanup would delete. `packages` is a JSON array of package names, for example
+# '["scalardl-ledger", "scalardl-client"]', and each package is handled by its own job.
+#
+# Every SNAPSHOT push moves its tag and leaves the previous image behind untagged. ghcr.io never
+# collects them by itself, so this workflow is meant to delete them.
+#
+# A blanket "delete untagged" is not an option here. An image pushed by our workflows is an OCI index
+# whose platform and attestation manifests are untagged by construction; they are the image's
+# contents, and deleting them makes the tag impossible to pull. dataaxiom/ghcr-cleanup-action reads
+# the manifest of every listed version and takes the children of every index out of the candidates,
+# which is what makes this safe as long as the list is complete; see the limits by number of
+# versions below. With delete-untagged, only untagged versions are candidates, so release tags and
+# the live SNAPSHOT tags stay. When an image is deleted, two kinds of versions go with it, whether
+# they are tagged or not (deleteImage in src/image-deleter.ts): the children that no other listed
+# index references, and the versions that refer to the image, which are the ones whose manifest
+# names it as its OCI subject and the ones tagged "sha256-<digest>.*" (cosign signatures and
+# attestations). An image built by a single buildx build has no tagged children.
+#
+# Why this tool and not snok/container-retention-policy: v3.1.0 of that tool stops fetching the list
+# of versions when the rate limit of the token is almost used up and goes on as if the list were
+# complete. The children of the tagged versions it did not fetch are then deleted while the job
+# stays green. ghcr-cleanup-action does not stop on a rate limit like that: it waits and retries,
+# and fails the job if that does not help. That is the only difference claimed here; its list can
+# still be incomplete in another way, described below. The statements about the tool in this file
+# come from its source at the pinned commit unless noted otherwise; the files are under src/
+# (package-repo.ts, octokit-client.ts, registry.ts, http-retry.ts, main.ts, and the ones named with
+# a statement):
+#
+# - It fetches every page of the list before it deletes anything.
+# - On a primary or secondary rate limit it waits and retries up to 3 times, then the request fails.
+# - A failed request to the GitHub API or to ghcr.io while the list and the manifests are loaded
+#   fails the job, after its retries. That includes a package that does not exist or that the token
+#   cannot read, and an index that cannot be read. Nothing is deleted in that case, because the
+#   list and the manifests are loaded before the first deletion. A failure during the deletion
+#   leaves the versions deleted so far deleted.
+# - A manifest is used only if its bytes match its digest.
+#
+# For now this workflow only runs as a dry run: it lists what it would delete and deletes nothing.
+# The dry run is fixed in this file and a caller cannot turn it off. Callers should start it only
+# manually (workflow_dispatch). Add a schedule to the callers and the actual deletion to this file
+# only after a dry run has shown that the children of the tagged images are protected.
+#
+# In the log of each package, check all of the following:
+#
+# - The job is green and the log has "***** In dry run mode - No packages will be deleted *****".
+# - "[<package>] Loaded package data (N)": N is the number of active versions of the package.
+#     gh api --paginate "/orgs/scalar-labs/packages/container/<package>/versions?per_page=100&state=active" --jq '.[].id' | wc -l
+#   If the name of the package contains "/", write it as "%2F" in this path. The tool takes the
+#   number of pages from the rel="last" link of the first response and treats a response without
+#   that link as the only page, so a list cut off at 100 would show here. N can differ by the
+#   versions pushed between the run and this command.
+# - "[<package>] Deleting packages" has one line that starts with
+#   " deleting package id: <id> digest: <digest>" for every version that would be deleted, the
+#   children of the deleted indexes included. The digest is not always the end of the line: a child
+#   has a label after it, such as "architecture: amd64", and a tagged version has "tag: <tags>"
+#   (deletePackageVersion in src/package-repo.ts). When there is nothing to delete, the group has
+#   "Nothing to delete" instead. In a dry run these lines are printed and nothing is deleted. None
+#   of these digests may be a child of a tagged image. The children of a tagged image are the
+#   digests its index references:
+#     docker buildx imagetools inspect --raw ghcr.io/scalar-labs/<package>:<tag> | jq -r '.manifests[]?.digest'
+#   Take the tagged versions from the API, one line per version (id, digest, tags), and not from
+#   the "Loaded package data" group of the log. The failure to look for is a tagged index that is
+#   missing from the list of the tool, and such an index is missing from that group as well:
+#     gh api --paginate "/orgs/scalar-labs/packages/container/<package>/versions?per_page=100&state=active" --jq '.[] | select(.metadata.container.tags | length > 0) | "\(.id) \(.name) \(.metadata.container.tags | join(" "))"'
+#
+# What applies to a package depends on N, its number of active versions. The tool finds the children
+# only through the versions it listed and the manifests it read, so both get harder as N grows:
+#
+# - Up to 100 versions: the list is a single request, so no version can be missing from it.
+# - More than 100 versions: the tool fetches the pages after the first by page number, 10 at a time
+#   (PACKAGE_LIST_PAGE_CONCURRENCY in src/package-repo.ts). A version that is pushed or deleted
+#   while the pages are being fetched shifts the pages, and a version can then be missing from the
+#   list. If it is a tagged index, its children become candidates and the job stays green. The
+#   concurrency group below keeps two cleanup runs of the same package apart; it does not cover
+#   the workflows that push. In a dry run the comparison of the digests above shows it, because
+#   the tagged versions are taken from the API and not from the log. A single missing version
+#   does not stand out in the comparison of N. Nothing shows it in an unattended run, so this has
+#   to be settled before the deletion is added.
+# - More than 1000 versions: in addition, the "Loaded package data" group has only the first 1000
+#   versions, followed by "... <n> more entries truncated" (DEFAULT_LISTING_LIMIT in src/utils.ts).
+#   The number in the title of the group and the lines of "Deleting packages" are not cut, so the
+#   checks above stay the same.
+# - Any number: every run fetches the manifest of every version from ghcr.io, 10 at a time
+#   (MANIFEST_FETCH_CONCURRENCY in src/manifest-analyzer.ts), and with manifest-cache off nothing
+#   is kept between runs. The time of a run grows with N, and a dry run does not make N smaller.
+#   How many versions fit into timeout-minutes has not been measured. If the job of a package
+#   runs into the timeout, a rerun does the same work again; raise timeout-minutes for it.
+#
+# The caller chooses the token and passes it as the secret TOKEN:
+#
+#   jobs:
+#     ghcr-cleanup:
+#       uses: scalar-labs/actions/.github/workflows/ghcr-cleanup-reusable.yaml@main
+#       permissions:
+#         contents: read
+#         packages: read
+#       secrets:
+#         TOKEN: ${{ secrets.CR_PAT }}  # or ${{ secrets.GITHUB_TOKEN }}
+#       with:
+#         packages: '["scalardl-ledger", "scalardl-client"]'
+#
+# Requirements for the token, taken from the README of the tool at the pinned commit. The tool does
+# not check the scopes of a token itself; a lack of them shows up as a failed request.
+#
+# - A personal access token must be a classic one (ghp_...) with the write:packages and
+#   delete:packages scopes. The README says that fine-grained personal access tokens do not work
+#   with the registry API.
+# - With GITHUB_TOKEN, the job needs packages: write to delete, and the repository that runs the
+#   workflow must have the Admin role in the settings of each package (Manage Actions access).
+# - Either token is also sent to ghcr.io to read the manifest of every version, so it must be able
+#   to pull the packages.
+#
+# GITHUB_TOKEN is the token to use in the long run. The plan is to move every caller to it, for
+# the push of the images as well as for this workflow. A personal access token stays possible so
+# that the callers can move one at a time. These are the problems of a personal access token:
+#
+# - A classic token with the delete:packages scope can delete every package that its user
+#   administers, and the action holds it. GITHUB_TOKEN can only delete the packages that grant the
+#   calling repository the Admin role.
+# - Its rate limit is shared by every repository and every job that uses it. When it is used up,
+#   the job waits for the reset and fails if that takes longer than its retries or its timeout.
+#   The rate limit of GITHUB_TOKEN is per repository.
+# - It is a long-lived secret that is tied to one user.
+#
+# To move a caller to GITHUB_TOKEN:
+#
+# - The existing packages were created with a personal access token, so no repository has access
+#   to them yet. In the settings of each package, add the calling repository with the Admin role
+#   under "Manage Actions access". Write is enough to push; deleting needs Admin.
+# - Switch the registry login of the workflows that push the images to GITHUB_TOKEN, with
+#   packages: write on the job.
+# - Pass GITHUB_TOKEN as TOKEN to this workflow.
+#
+# See "Upgrading a workflow that accesses a registry using a personal access token" in
+# https://docs.github.com/en/packages/managing-github-packages-using-github-actions-workflows/publishing-and-installing-a-package-with-github-actions
+#
+# Passing GITHUB_TOKEN as a secret of a reusable workflow is documented; the GitHub documentation on
+# reusing workflows has an example that passes `token: ${{ secrets.GITHUB_TOKEN }}`:
+# https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows
+#
+# None of the following has been verified. It can only be verified by running the workflow in a
+# real caller repository, so check it in the first dry run of each caller:
+#
+# - With CR_PAT: that the secret holds a classic personal access token that can list the versions
+#   of the packages and pull them. If not, the job fails before it lists anything.
+# - With GITHUB_TOKEN: that a dry run passes with packages: read. A dry run only reads: it lists the
+#   versions and fetches the manifests. If the permission is not enough, the job fails.
+# - That the behavior on a rate limit is as described above. It was read in the source of the tool
+#   and of the Octokit plugins it bundles, not observed.
+# - That the job of the package with the most versions finishes within timeout-minutes. Take the
+#   duration of that job in the first dry run and set timeout-minutes from it.
+#
+# A green dry run does not show that the token can delete. The tool does not check the scopes of a
+# token, and a dry run sends no delete request. The delete:packages scope of a personal access
+# token, and packages: write with the Admin role for GITHUB_TOKEN, are used for the first time by
+# the first actual deletion.
+on:
+  workflow_call:
+    inputs:
+      packages:
+        description: 'Non-empty JSON array of the names of the ghcr.io packages (container images) under the `scalar-labs` organization to process. For example, `''["scalardl-ledger", "scalardl-client"]''`. Each package is handled by its own job. A name must not appear twice. A name must consist only of lowercase letters, digits, `.`, `_`, and `-`, in one or more segments separated by `/` (for example, `scalardl-ledger` or `scalardl/ledger`), and each segment must start with a lowercase letter or a digit. Otherwise, the job of that package fails without running the tool.'
+        required: true
+        type: string
+    secrets:
+      TOKEN:
+        description: 'Token that the tool uses to access the package versions of the `scalar-labs` organization. Pass either a classic personal access token that has the `write:packages` and `delete:packages` scopes (`secrets.CR_PAT`) or the token of the run (`secrets.GITHUB_TOKEN`). A fine-grained personal access token does not work. It must be passed explicitly; `secrets: inherit` does not set it.'
+        required: true
+
+# packages: read is for a caller that passes GITHUB_TOKEN as TOKEN; a personal access token does not
+# depend on it. The permissions of a called workflow cannot exceed those of the calling job, and
+# they cannot be made conditional, so every calling job has to grant packages: read, also the ones
+# that pass a personal access token. See
+# https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations
+#
+# packages: read is the least that a dry run can need. Whether it is enough has not been verified
+# and can only be verified by a run in a real caller repository; see the header. Deleting needs
+# packages: write according to the README of the tool.
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  # `packages` is expanded into the matrix of the next job with fromJSON. If it is not valid JSON, or
+  # not a non-empty array, that expansion fails with an error that does not name the input. This job
+  # checks it first and says what is wrong. The next job needs this one, so it is skipped when the
+  # check fails.
+  #
+  # The value is passed through env, not interpolated into the script. The names themselves are
+  # checked in the next job, right before the tool runs.
+  validate-packages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Validate the packages input
+        env:
+          PACKAGES: ${{ inputs.packages }}
+        run: |
+          # --slurp wraps the input into an array of the JSON values it contains, so that an input
+          # with more than one value is rejected as well.
+          #
+          # A name must not appear twice. The jobs of the same name would share a concurrency
+          # group, which keeps only one pending job and cancels the others.
+          if ! jq --exit-status --slurp 'length == 1 and (.[0] | type == "array" and length > 0 and all(.[]; type == "string") and length == (unique | length))' <<<"$PACKAGES" >/dev/null; then
+            echo "::error::Invalid packages input. It must be a JSON array of one or more strings without duplicates, for example '[\"scalardl-ledger\", \"scalardl-client\"]'."
+            exit 1
+          fi
+
+  list-untagged-container-images:
+    needs: validate-packages
+    runs-on: ubuntu-latest
+    # A job that calls a reusable workflow cannot set timeout-minutes, so the limit has to be here.
+    # See the list of keywords that a job calling a reusable workflow can use in
+    # https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations
+    #
+    # On a rate limit the tool waits for the reset before it retries. A wait longer than this limit
+    # ends the job as failed.
+    #
+    # The value has not been measured against this tool, which fetches the manifest of every
+    # version on every run. Set it from the duration of the largest package in the first dry run;
+    # see the header.
+    timeout-minutes: 15
+
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJSON(inputs.packages) }}
+
+    # Two runs must not work on the same package of the same repository at the same time. The group
+    # is set on the job, not on the workflow, and includes the package: a group keeps only one
+    # pending job and cancels the others, so the jobs of one matrix must not share a group. In a
+    # called workflow the github context is the one of the caller, so github.repository is the
+    # caller repository and different callers do not wait for each other.
+    #
+    # - Pending jobs of a group:
+    #   https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency
+    # - The contexts that jobs.<job_id>.concurrency can use (matrix is one of them):
+    #   https://docs.github.com/en/actions/reference/workflows-and-actions/contexts
+    # - The github context in a called workflow:
+    #   https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations
+    concurrency:
+      group: ghcr-cleanup-${{ github.repository }}-${{ matrix.package }}
+      cancel-in-progress: false
+
+    steps:
+      # The tool reads its `package` input as a comma-separated list and turns on wildcard matching
+      # over every package of the organization when the value contains "*" or "?" (src/config.ts).
+      # The names come from the caller, so reject anything but the characters a package name needs:
+      # one job must work on exactly one package. The name is passed through env, not interpolated
+      # into the script, so that it cannot be run as a part of the script.
+      #
+      # A name can have several segments separated by "/", as in "<repository>/<image>". A segment
+      # must not be empty, so a name cannot start or end with "/" or contain "//".
+      #
+      # A segment must start with a lowercase letter or a digit. The tool puts the name into the
+      # path of its requests to ghcr.io without encoding it (`/v2/<owner>/<package>/...` in
+      # src/registry.ts), so a segment such as ".." would point the request, which carries the
+      # token, at a path outside the organization.
+      - name: Validate the package name
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          export LC_ALL=C
+          if [[ ! "$PACKAGE" =~ ^[a-z0-9][a-z0-9._-]*(/[a-z0-9][a-z0-9._-]*)*$ ]]; then
+            echo "::error::Invalid package name. A package name must consist only of lowercase letters, digits, '.', '_', and '-', in one or more segments separated by '/'. Each segment must start with a lowercase letter or a digit."
+            exit 1
+          fi
+
+      # dataaxiom/ghcr-cleanup-action v1.3.0, pinned by commit. The action holds the token, and the
+      # tags v1 and v1.3.0 can be moved. The action runs dist/index.js of the repository, so the
+      # commit pins the code that runs. The statements in the header describe the source at this
+      # commit (v1.3.0). Dependabot updates this pin with the other actions (.github/dependabot.yml);
+      # after an update the header describes an older commit than the one that runs.
+      #
+      # owner: the packages belong to the organization, not to the caller repository.
+      # package: one package per job, so that each package has its own log to check against the
+      #   criteria above.
+      # delete-untagged: only untagged versions are candidates. The versions that refer to a
+      #   deleted image are deleted with it even if they are tagged; see the header. Set
+      #   explicitly; the tool also turns it on by default when no other delete or keep option is
+      #   set.
+      # older-than: a push uploads the platform and attestation manifests before the index that
+      #   references them, and a run landing in between would see them unreferenced. Only
+      #   candidates that are at least a day old are considered, which covers manifests that are
+      #   new. It does not cover a manifest that an old untagged index shares with the index being
+      #   pushed: the age is checked on the candidates only (applyAgeFilter in src/image-filter.ts),
+      #   not on the children that are deleted with them, and a child is kept only if another
+      #   listed index references it. A rebuild that produces an identical platform manifest
+      #   could lose it that way.
+      # dry-run: fixed for now, so no run can delete anything. The tool deletes unless it is told
+      #   not to: the default of dry-run is false. Removing this line turns the deletion on just as
+      #   changing the value to false does.
+      # manifest-cache: off, so that every run reads the manifests from ghcr.io and does not depend
+      #   on the Actions cache of the caller repository.
+      - name: List untagged versions of ${{ matrix.package }} that would be deleted
+        uses: dataaxiom/ghcr-cleanup-action@ac45a8c04b1eb4b27974ca79a0a74f344c93664b # v1.3.0
+        with:
+          token: ${{ secrets.TOKEN }}
+          owner: scalar-labs
+          package: ${{ matrix.package }}
+          delete-untagged: true
+          older-than: 1 day
+          dry-run: true
+          manifest-cache: false
