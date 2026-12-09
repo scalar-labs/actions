@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+
+# Deletes the image that a tag of a ghcr.io package of an organization points to. See action.yml.
+#
+# The script succeeds only if everything goes as expected. Anything else ends it with an error,
+# and a person takes it from there. It does not try to recover by itself.
+#
+# Requires GH_TOKEN for the GitHub API, and a Docker login to ghcr.io that can pull the package.
+
+set -e -o pipefail; [[ -n "$DEBUG" ]] && set -x
+
+if [[ $# -ne 3 ]]; then
+    echo "usage: $0 org package tag" >&2
+    exit 1
+fi
+
+org=$1
+package=$2
+tag=$3
+
+# Allow only the characters that a package name and a tag can have: both go into the path of an
+# API request and into an image reference.
+#
+# The messages do not contain the rejected value. The runner reads every line of the output that
+# starts with `::` as a command, so a value with a line break could pass a command to it.
+#
+# If one of these errors occurs, check the `package` and `tag` inputs in the calling workflow:
+# - `package` is the name of the package alone, without `ghcr.io/` and without the organization.
+# - A value that is computed in the workflow, such as a version read from a file, can be empty or
+#   can carry a line break or a space at its end.
+export LC_ALL=C
+if [[ ! $package =~ ^[a-z0-9][a-z0-9._-]*(/[a-z0-9][a-z0-9._-]*)*$ ]]; then
+    echo "::error::Invalid package name. It must consist of lowercase letters, digits, '.', '_', and '-', in one or more segments separated by '/', and each segment must start with a lowercase letter or a digit."
+    exit 1
+fi
+if [[ ! $tag =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]]; then
+    echo "::error::Invalid tag. It must consist of letters, digits, '.', '_', and '-', must not start with '.' or '-', and must be at most 128 characters long."
+    exit 1
+fi
+
+# Runs a command up to 3 times and prints its output only when it succeeds, so that the output of
+# a failed attempt cannot get mixed into the result.
+#
+# Use it only for a command that reads. A read changes nothing, so running it again is safe, and
+# that takes care of a failure that passes, such as a network error. The deletions below are not
+# run again: after a failed deletion the state is not known, and the second answer would differ
+# from the first one.
+#
+# Why every failure is tried again, also one that cannot pass, such as 404 for a package that does
+# not exist or 403 for a missing permission: telling the two kinds apart would mean reading the
+# error text of `gh` and of `docker`, which have different formats and are not a stable interface.
+# A rule by status code would be wrong in both directions as well: a rate limit is reported as 429
+# and as 403, so "do not try 4xx again" gives up on a failure that passes, and "try 403 again"
+# waits on a missing permission. The price of not telling them apart is 10 seconds before the
+# error.
+#
+# A read that still fails after the last attempt is a situation that this script does not expect.
+# Ending with an error there, and stopping, is the intended behavior.
+retry() {
+    local attempt output
+    for attempt in 1 2 3; do
+        if output=$("$@"); then
+            printf '%s\n' "$output"
+            return 0
+        fi
+        if [[ $attempt -lt 3 ]]; then
+            echo "Attempt ${attempt} of 3 failed. Trying again in 5 seconds." >&2
+            sleep 5
+        fi
+    done
+    return 1
+}
+
+# A package name can contain slashes (e.g., `foo/bar`), which must be URL-encoded in the API path
+versions_path="/orgs/${org}/packages/container/${package//\//%2F}/versions"
+
+# A tag and a package version are different things. A version is one manifest: it has a numeric id,
+# and its `name` is the digest of the manifest. A tag is a name attached to a version. The API
+# deletes a version by its id and has no request that returns the id for a tag or for a digest, so
+# the ids are looked up in the list of all versions.
+#
+# This fails with 404 if the package does not exist yet, which is the case before the first push
+# of a new image. See "Using the action with a new package" in action.yml.
+#
+# If this fails, nothing is deleted yet. Check the error of `gh` in the log:
+# - 404: Does the package exist under the organization, and is its name spelled as on GitHub? If
+#   it does not exist yet, see "Using the action with a new package" in action.yml. GitHub can
+#   answer 404 for a package that the token cannot see as well, so check the next point too.
+# - 401 or 403: Does the calling job have `packages: write`? Does the calling repository have the
+#   Admin role in the settings of the package (Manage Actions access)?
+# - A network error or 5xx on all 3 attempts: check https://www.githubstatus.com/ and run the job
+#   again.
+versions=$(retry gh api --paginate "${versions_path}?per_page=100" \
+    --jq '.[] | {id, name, html_url, tags: .metadata.container.tags}' | jq --slurp '.')
+
+# A tag that does not exist is not an error: it is the case for the first push of a tag, for
+# example after the version of the project was raised.
+#
+# Why the list is not fetched a second time to make sure that the tag is really missing: the list
+# is read in pages. If another run deletes versions of the same package while the pages are read,
+# the versions after the deleted ones move up, and one of them can move to a page that was already
+# read and be missed. If the version of the tag is missed, the script ends here with success, the
+# push goes on, and the previous image stays behind without a tag. If a referenced version is
+# missed, it is left out below and stays behind in the same way. Nothing is broken by that, and
+# check-ghcr-untagged-images counts what stays behind. It does not happen when the jobs that push
+# to the package run one at a time, which the concurrency group per package in action.yml does.
+# A second fetch can miss a version in the same way, and it doubles the requests of every run.
+target=$(jq --compact-output --arg tag "$tag" 'map(select(.tags | index($tag))) | first' <<< "$versions")
+if [[ $target == null ]]; then
+    echo "ghcr.io/${org}/${package}:${tag} does not exist. Nothing to delete."
+    exit 0
+fi
+
+# Deleting a version removes all of its tags.
+#
+# If this error occurs, nothing is deleted. The message lists the tags of the version. Check:
+# - Which workflow pushes the other tags? The same image was pushed under several tags.
+# - Are the other tags still needed? If not, the version can be deleted by hand on its page on
+#   GitHub, and the next run then finds no tag and goes on to the push.
+# - If they are needed, this action cannot be used for this tag.
+if [[ $(jq '.tags | length' <<< "$target") -ne 1 ]]; then
+    echo "::error::ghcr.io/${org}/${package}:${tag} has other tags as well: $(jq -r '.tags | join(", ")' <<< "$target"). Nothing is deleted."
+    exit 1
+fi
+
+target_id=$(jq -r '.id' <<< "$target")
+target_digest=$(jq -r '.name' <<< "$target")
+
+# A multi-platform image is an index that references the manifests of its platforms and
+# attestations. Each of them is a version of its own, without a tag, and stays when only the
+# version of the index is deleted. A single-platform image has no `manifests`.
+#
+# If this fails, nothing is deleted in this run. Check the error of `docker` in the log:
+# - An authorization error (401, 403, "failed to authorize"): Is there a step that logs in to
+#   ghcr.io before this one? Can the token of that login pull the package?
+# - "not found": Did another run delete or push the tag at the same time? Check the concurrency
+#   group of the calling job; see action.yml.
+# - Did an earlier run fail in the middle of the deletions? Its log lists the versions that it
+#   was about to delete, with the URL of each. Delete the ones that are left by hand, the version
+#   of the tag last.
+# - A network error or 5xx on all 3 attempts: check https://www.githubstatus.com/ and run the job
+#   again.
+manifest=$(retry docker buildx imagetools inspect --raw "ghcr.io/${org}/${package}@${target_digest}")
+
+# The referenced versions, each with the platform that the index gives for it. A referenced
+# manifest that is not in the list of versions is left out: after a run that failed halfway, the
+# manifests that it deleted are such ones.
+#
+# Why this does not check whether the index of another tag references the same manifest: a manifest
+# that two tags share is deleted here, and the other tag can then no longer be pulled. The images
+# that this is used for are not expected to share a manifest between tags. Checking it would mean
+# reading the manifest of every other tagged version before every push, one request each, and that
+# brings problems of its own:
+# - Every one of those reads can fail, and a failure stops the push. The more tagged versions a
+#   package has, the more often a push would be stopped by something unrelated to it.
+# - A tagged version can be deleted between the list and its read, by a run that pushes another
+#   tag. That read then fails although nothing is wrong, which is the problem that
+#   check-ghcr-untagged-images has.
+# - The time of every push grows with the number of tagged versions of the package.
+#
+# Why this does not follow an index inside the index: only the manifests that the index references
+# directly are taken. If one of them were an index itself, it would be deleted and the manifests
+# that it references would stay, without a tag. An image built by one buildx build is not nested
+# like that. Following it would mean reading every referenced manifest to see what it references,
+# to an unknown depth; each of those reads is one more request that can fail and stop the push.
+# What would be left behind has no tag, so check-ghcr-untagged-images counts it.
+children=$(jq --compact-output --argjson manifest "$manifest" '
+    ($manifest.manifests // []
+        | map({key: .digest, value: "\(.platform.os // "unknown")/\(.platform.architecture // "unknown")"})
+        | from_entries) as $platforms
+    | map(select($platforms[.name] != null) | . + {platform: $platforms[.name]})' <<< "$versions")
+
+# A referenced manifest with a tag is not expected: a manifest of a platform or of an attestation
+# has no tag of its own. Deleting it would remove that tag.
+#
+# If this error occurs, nothing is deleted. Check on the page of the package on GitHub:
+# - Which of the versions that the index references has a tag, and which tag? The digests are in
+#   the output of `docker buildx imagetools inspect ghcr.io/<organization>/<package>:<tag>`.
+# - Which workflow pushed that tag? An image of one platform was pushed under a tag of its own.
+if jq --exit-status 'any(.[]; .tags | length > 0)' <<< "$children" > /dev/null; then
+    echo "::error::ghcr.io/${org}/${package}:${tag} references a version that has a tag. Nothing is deleted."
+    exit 1
+fi
+
+# Print what is about to be deleted before the first deletion, so that the log has what is needed
+# to finish the deletion by hand if a deletion below fails: the page of each version on GitHub has
+# a button to delete it.
+echo "Versions of ghcr.io/${org}/${package} to delete (id, digest, tag or platform, page on GitHub):"
+jq -r '"  \(.id) \(.name) tag=\(.tags[0]) \(.html_url)"' <<< "$target"
+jq -r '.[] | "  \(.id) \(.name) platform=\(.platform) \(.html_url)"' <<< "$children"
+
+# The referenced versions go first and the version of the tag goes last. If a deletion fails, the
+# script stops there and the index is still in place, so the next run finds the tag again, reads
+# the same index, and deletes what is left. Until then the tag exists but cannot be pulled.
+#
+# buildx can read the index although manifests that it references are gone: with `--raw`,
+# `docker buildx imagetools inspect` requests only the manifest that it is given and none of the
+# manifests that this one references. This was read in the source of buildx v0.39.1
+# (util/imagetools/printers.go: Print returns the raw bytes before the code that loads the
+# referenced manifests), and it is the same from v0.7.1 on.
+#
+# If a deletion fails, the versions that were deleted before it are gone, the push does not run,
+# and the tag cannot be pulled. The lines "Deleted the version <id>" in the log show how far the
+# run got. Check the error of `gh` for the version that failed:
+# - A network error or 5xx: run the job again, or let the push of the next commit do it.
+# - 400 "You cannot delete the last tagged version of a package": the tag to delete is the only
+#   tag of the package. GitHub refuses this every time; see the limits in action.yml. Push
+#   another tag to the package, or do without this action for this package.
+# - 403: Does the calling repository have the Admin role in the settings of the package? Write is
+#   not enough to delete. For a public package, does the version have more than 5,000 downloads?
+#   GitHub refuses that every time as well; see the limits in action.yml.
+# - 404: Did another run delete the version at the same time? Check the concurrency group of the
+#   calling job; see action.yml.
+# If running the job again does not help, delete the versions that are left by hand, the version
+# of the tag last. The list printed above has the URL of each.
+#
+# Why this does not check first whether the tag to delete is the only tag of the package: in that
+# case the referenced versions are deleted, GitHub then refuses to delete the version of the tag
+# (the 400 above), and the tag is left in place but cannot be pulled. A check before the first
+# deletion could stop with nothing deleted instead. It is left out for these reasons:
+# - The case is rare. A package has only one tag before its first release; after that, the tags
+#   of the releases stay.
+# - The check would rest on a rule of GitHub that is not in its documentation. If GitHub drops or
+#   changes the rule, the check refuses a deletion that would work.
+# - Which versions GitHub counts as tagged for this rule is not documented either, for example a
+#   cosign signature with a `sha256-<digest>.sig` tag. A count made here can differ from the one
+#   that GitHub makes, so the check can stop when the deletion would work, or let through a
+#   deletion that GitHub refuses.
+# The case is a situation that this script does not expect. Ending with an error at the refused
+# deletion, and stopping, is the intended behavior.
+#
+# The ids are put into a variable first. A command that fails inside the word list of `for` does
+# not stop the script, and the loop would then run with what is left of the list.
+child_ids=$(jq -r '.[].id' <<< "$children")
+for id in $child_ids "$target_id"; do
+    gh api --silent --method DELETE "${versions_path}/${id}"
+    echo "Deleted the version ${id}"
+done
