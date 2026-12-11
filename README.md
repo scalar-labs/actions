@@ -12,18 +12,24 @@ Pushing a tag that already exists, such as `-SNAPSHOT`, moves the tag and leaves
 
 ```yaml
 jobs:
+  version:
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      # ...set the output `version`, for example to 4.0.0-SNAPSHOT...
   push:
+    needs: version
     permissions:
       contents: read
       packages: write
     concurrency:
-      group: push-snapshot-scalardl-ledger
+      group: push-snapshot-scalardl-ledger-${{ needs.version.outputs.version }}
     steps:
       # ...log in to ghcr.io and build the image...
       - uses: scalar-labs/actions/delete-ghcr-image@main
         with:
           package: scalardl-ledger
-          tag: 4.0.0-SNAPSHOT
+          tag: ${{ needs.version.outputs.version }}
       # ...push the image...
 ```
 
@@ -42,9 +48,11 @@ The action has not been tested in a job that runs in a container (`jobs.<job_id>
 
 Runs that push the same tag must not overlap. If another run pushes the tag while this action runs, this action can delete manifests that the new image shares with the previous one. The tag then exists but cannot be pulled, and no step fails. The action cannot prevent this by itself, so set a concurrency group on the calling job as in the example:
 
-- Use a fixed group name for each package, for example `push-snapshot-<package>`. A name that contains `github.ref` or another value of the run does not keep apart two runs that push the same tag from different refs.
-- Every job of the repository that pushes the tag of the package must use the same group name.
-- Jobs that push different packages must use different group names. GitHub keeps only one pending job per group and cancels the pending job that is already there when another one arrives, so a group shared between packages cancels pushes of the other packages.
+- Make the group name out of the package and the tag, for example `push-snapshot-<package>-<tag>`, or `push-snapshot-<tag>` for a job that pushes the tag to several packages. Two runs that push the same tag then always share a group, whatever ref they run on. A name that contains `github.ref` or another value of the run instead of the tag does not keep apart two runs that push the same tag from different refs.
+- Compute the tag in an earlier job and pass it with `needs`, as in the example. The `concurrency` of a job can use the `needs` context; the `concurrency` of a workflow cannot.
+- Every job of the repository that pushes the tag must use the same group name.
+- Do not use one group for different tags, for example one group per package. GitHub keeps only one pending job per group and cancels the pending job that is already there when another one arrives. When the pushes of three branches come close together, one of them is cancelled, a cancelled job is not shown as a failure, and the snapshot of that branch stays old until its next push.
+- Runs that push different tags to the same package can overlap with this. A run can then miss a version in the list of versions while another run deletes versions; the previous image stays behind without a tag, and `check-ghcr-untagged-images` counts it.
 - A concurrency group only covers the runs of one repository. A tag must not be pushed from more than one repository.
 
 See the comments in [delete-ghcr-image/action.yml](delete-ghcr-image/action.yml) for the behavior and the limits.

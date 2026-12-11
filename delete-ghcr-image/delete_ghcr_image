@@ -116,9 +116,11 @@ versions=$(retry gh api --paginate "${versions_path}?per_page=100" \
 # read and be missed. If the version of the tag is missed, the script ends here with success, the
 # push goes on, and the previous image stays behind without a tag. If a referenced version is
 # missed, it is left out below and stays behind in the same way. Nothing is broken by that, and
-# check-ghcr-untagged-images counts what stays behind. It does not happen when the jobs that push
-# to the package run one at a time, which the concurrency group per package in action.yml does.
-# A second fetch can miss a version in the same way, and it doubles the requests of every run.
+# check-ghcr-untagged-images counts what stays behind. It can happen when runs that push different
+# tags to the same package overlap, which the concurrency group per tag in action.yml allows: one
+# group per package would rule it out, but cancels pushes when several branches push close
+# together. A second fetch can miss a version in the same way, and it doubles the requests of
+# every run.
 target=$(jq --compact-output --arg tag "$tag" 'map(select(.tags | index($tag))) | first' <<< "$versions")
 if [[ $target == null ]]; then
     echo "ghcr.io/${org}/${package}:${tag} does not exist. Nothing to delete."
