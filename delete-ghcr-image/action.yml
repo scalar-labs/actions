@@ -1,0 +1,154 @@
+name: Delete a ghcr.io image by tag
+
+# Deletes the image that one tag of a ghcr.io package of the scalar-labs organization points to.
+#
+# It is meant for tags that are pushed again and again, such as `-SNAPSHOT`. Pushing a tag that
+# already exists moves the tag and leaves the previous image behind untagged, and ghcr.io never
+# collects it. Call this action right before the push, so that the previous image is deleted
+# instead of left behind:
+#
+#   jobs:
+#     version:
+#       outputs:
+#         version: ${{ steps.version.outputs.version }}
+#       steps:
+#         - ...set the output `version`, for example to 4.0.0-SNAPSHOT...
+#     push:
+#       needs: version
+#       permissions:
+#         contents: read
+#         packages: write
+#       concurrency:
+#         group: push-snapshot-scalardl-ledger-${{ needs.version.outputs.version }}
+#       steps:
+#         - ...log in to ghcr.io and build the image...
+#         - uses: scalar-labs/actions/delete-ghcr-image@main
+#           with:
+#             package: scalardl-ledger
+#             tag: ${{ needs.version.outputs.version }}
+#         - ...push the image...
+#
+# What is deleted:
+#
+# - The package version that has the tag.
+# - If that version is an index (a multi-platform image), the untagged package versions of the
+#   manifests it references: the platform manifests and the attestation manifests.
+#
+# Behavior:
+#
+# The step succeeds only if everything goes as expected. Anything else fails the step, so the
+# push after it does not run, and a person takes it from there. The action does not try to
+# recover by itself. Pushing a snapshot is not urgent: run the job again, or let the push of the
+# next commit do it.
+#
+# - The tag does not exist: nothing is deleted and the step succeeds. That is the case for the
+#   first push of a tag, for example after the version of the project was raised.
+# - Before the first deletion, the versions to delete are printed to the log: the id, the digest,
+#   the tag or the platform, and the URL of the page of the version on GitHub. If a deletion
+#   fails, the remaining versions can be deleted by hand on those pages.
+# - The referenced manifests are deleted first and the version of the tag last. If a deletion
+#   fails, the tag and its index are still in place, so the next run finds the tag again and
+#   deletes what is left. Until then the tag exists but cannot be pulled. buildx can read the
+#   index although manifests that it references are gone: with `--raw` it requests only the
+#   manifest that it is given (read in the source of buildx v0.39.1).
+# - Reading the list of versions and reading the manifest are tried up to 3 times, with 5 seconds
+#   in between. They change nothing, so running them again is safe. A deletion is not tried
+#   again.
+# - The step fails in all of these cases, and nothing is deleted in the first five:
+#   - The tag does not end with `-SNAPSHOT`. Only a snapshot tag is deleted, so that the tag of
+#     a release that is passed by mistake is not.
+#   - The package is not found; see "Using the action with a new package" below.
+#   - The list of versions or the manifest cannot be read.
+#   - The version of the tag has other tags as well. Deleting a version removes all of its tags.
+#   - A referenced manifest has a tag.
+#   - A deletion fails.
+#
+# Using the action with a new package:
+#
+# The action can be used once the package exists and has at least one tag other than the one to
+# delete. Before that, the step fails:
+#
+# - The package does not exist yet: the list of its versions cannot be read (HTTP 404), and
+#   nothing is deleted.
+# - The tag to delete is the only tag of the package: GitHub refuses to delete the last tagged
+#   version of a package (HTTP 400, see Limits). The referenced manifests are already deleted at
+#   that point, so the tag cannot be pulled until the next successful push.
+#
+# So push to a new package without this action, for example by hand or with the step disabled,
+# until the package has another tag, such as the tag of a release. Each of those pushes of the
+# tag leaves the previous image behind as untagged versions; delete them by hand on the page of
+# the package if needed. Also grant the calling repository the Admin role in the settings of the
+# package (see Requirements).
+#
+# Limits:
+#
+# - Between this step and the end of the push, the tag cannot be pulled. If the push fails, the
+#   tag stays missing until the next successful push. Build before this step to keep that short.
+# - GitHub refuses some deletions for good. Running the job again does not help then, and a person
+#   has to deal with it. If the refused version is the one of the tag, its referenced manifests
+#   are already deleted, so the tag cannot be pulled until that is done. Known cases:
+#   - The last tagged version of a package (HTTP 400). A package whose only tag is the one to
+#     delete cannot use this action. This is not in the GitHub documentation; it was observed by
+#     others, for example https://github.com/kairos-io/kairos/issues/4723
+#   - A version of a public package that has more than 5,000 downloads. See
+#     https://docs.github.com/en/rest/packages/packages#delete-package-version-for-an-organization
+# - Runs that push the same tag must not overlap. If another run pushes the tag between the time
+#   this action lists the versions and the time it deletes them, this action can delete manifests
+#   that the new image shares with the previous one. The tag then exists but cannot be pulled,
+#   and no step fails. The action cannot prevent this by itself; the caller has to, with a
+#   concurrency group on the calling job as in the example:
+#   - Make the group name out of the package and the tag, for example
+#     `push-snapshot-<package>-<tag>`, or `push-snapshot-<tag>` for a job that pushes the tag to
+#     several packages. Two runs that push the same tag then always share a group, whatever ref
+#     they run on. A name that contains `github.ref` or another value of the run instead of the
+#     tag does not keep apart two runs that push the same tag from different refs, for example
+#     a push to a branch and a manual run on another branch.
+#   - Compute the tag in an earlier job and pass it with `needs`, as in the example. The
+#     `concurrency` of a job can use the `needs` context; the `concurrency` of a workflow
+#     cannot.
+#   - Every job of the repository that pushes the tag must use the same group name.
+#   - Do not use one group for different tags, for example one group per package. GitHub keeps
+#     only one pending job per group and cancels the pending job that is already there when
+#     another one arrives. When the pushes of three branches come close together, one of them
+#     is cancelled, a cancelled job is not shown as a failure, and the snapshot of that branch
+#     stays old until its next push.
+#   - Runs that push different tags to the same package can overlap with this. Their images are
+#     not expected to share a manifest. A run can miss a version in the list of versions while
+#     another run deletes versions; the previous image then stays behind without a tag, and
+#     check-ghcr-untagged-images counts it.
+#   - A concurrency group only covers the runs of one repository. A tag must not be pushed from
+#     more than one repository.
+# - A manifest that the deleted index shares with the index of another tag is deleted as well,
+#   and that other tag can then no longer be pulled. The action does not check for this.
+# - A version that refers to the image from outside its index is not deleted, for example a cosign
+#   signature (tag `sha256-<digest>.sig`).
+#
+# Requirements:
+#
+# - `gh`, `jq`, and `docker buildx` on the runner. GitHub-hosted runners have them.
+# - A Docker login to ghcr.io that can pull the package, done before this step. The manifest of
+#   the image is read with it.
+# - The action uses GITHUB_TOKEN to list and delete the versions of the package. The calling job
+#   must have `packages: write`, and the calling repository must have the Admin role in the
+#   settings of the package (Manage Actions access). Write is enough to push; deleting needs Admin.
+description: 'Deletes the image that one tag of a ghcr.io package of the scalar-labs organization points to, including the platform and attestation manifests of a multi-platform image.'
+
+inputs:
+  package:
+    description: 'Name of the ghcr.io package (container image) under the `scalar-labs` organization, for example `scalardl-ledger`.'
+    required: true
+  tag:
+    description: 'Tag of the image to delete, for example `4.0.0-SNAPSHOT`. It must end with `-SNAPSHOT`.'
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # The inputs are passed through env, not interpolated into the script.
+    - name: Delete the image
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PACKAGE: ${{ inputs.package }}
+        TAG: ${{ inputs.tag }}
+      run: bash "$GITHUB_ACTION_PATH/delete_ghcr_image" scalar-labs "$PACKAGE" "$TAG"

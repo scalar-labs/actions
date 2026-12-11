@@ -1,0 +1,77 @@
+name: Check the untagged ghcr.io images
+
+# Counts the leftover versions of a ghcr.io package of the scalar-labs organization and fails if
+# there are `threshold` or more of them.
+#
+# A leftover version is a package version that has no tag and that no tagged version references.
+# Pushing a tag that already exists, such as `-SNAPSHOT`, moves the tag and leaves the previous
+# image behind as such versions: its index and the manifests of its platforms and attestations.
+# The untagged manifests that a tagged index references are parts of that image and do not count.
+#
+# This action only reads. It deletes nothing.
+#
+#   jobs:
+#     check:
+#       permissions:
+#         contents: read
+#         packages: read
+#       steps:
+#         - ...log in to ghcr.io...
+#         - uses: scalar-labs/actions/check-ghcr-untagged-images@main
+#           with:
+#             package: scalardl-ledger
+#             threshold: 50
+#
+# Notes:
+#
+# - The manifest of every tagged version is read from ghcr.io, one request per tagged version.
+# - A version that refers to an image from outside its index and has no tag counts as a leftover.
+# - A version that has a tag never counts, so the check does not notice what is left behind with
+#   a tag. An example is a cosign signature, which is a version with the tag `sha256-<digest>.sig`:
+#   delete-ghcr-image does not delete it with its image, and it is not counted here either.
+# - The step succeeds only if everything goes as expected and the count is below the threshold.
+#   Anything else fails the step, and no count is given then unless it is the count that is too
+#   high. In particular, the step fails if the list of versions or the manifest of a tagged
+#   version cannot be read: the count is only right if every manifest was read. That also happens
+#   when a tagged version is deleted after the list of versions was fetched, which
+#   delete-ghcr-image does before every push; run the check again then.
+# - Reading the list of versions and reading a manifest are tried up to 3 times, with 5 seconds
+#   in between. They change nothing, so running them again is safe.
+# - A version that is pushed while the action runs can make the count differ by a few. Leave some
+#   room in the threshold.
+#
+# Requirements:
+#
+# - `gh`, `jq`, and `docker buildx` on the runner. GitHub-hosted runners have them.
+# - A Docker login to ghcr.io that can pull the package, done before this step, unless the package
+#   is public.
+# - The action uses GITHUB_TOKEN to list the versions of the package. The calling job must have
+#   `packages: read`, and the calling repository must have access to the package in the settings
+#   of the package (Manage Actions access).
+description: 'Fails if a ghcr.io package of the scalar-labs organization has a given number or more of untagged versions that no tagged version references.'
+
+inputs:
+  package:
+    description: 'Name of the ghcr.io package (container image) under the `scalar-labs` organization, for example `scalardl-ledger`.'
+    required: true
+  threshold:
+    description: 'The step fails if the number of leftover versions is equal to or greater than this value. A positive integer of at most 9 digits.'
+    required: true
+
+outputs:
+  count:
+    description: 'Number of untagged versions that no tagged version references.'
+    value: ${{ steps.check.outputs.count }}
+
+runs:
+  using: composite
+  steps:
+    # The inputs are passed through env, not interpolated into the script.
+    - name: Count the leftover versions
+      id: check
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PACKAGE: ${{ inputs.package }}
+        THRESHOLD: ${{ inputs.threshold }}
+      run: bash "$GITHUB_ACTION_PATH/check_ghcr_untagged_images" scalar-labs "$PACKAGE" "$THRESHOLD"

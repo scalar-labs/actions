@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+
+# Counts the leftover versions of a ghcr.io package of an organization and fails if there are
+# `threshold` or more of them. See action.yml.
+#
+# Requires GH_TOKEN for the GitHub API, and a Docker login to ghcr.io that can pull the package
+# unless the package is public.
+
+set -e -o pipefail; [[ -n "$DEBUG" ]] && set -x
+
+if [[ $# -ne 3 ]]; then
+    echo "usage: $0 org package threshold" >&2
+    exit 1
+fi
+
+org=$1
+package=$2
+threshold=$3
+
+# The messages do not contain the rejected value. The runner reads every line of the output that
+# starts with `::` as a command, so a value with a line break could pass a command to it.
+#
+# If one of these errors occurs, check the `package` and `threshold` inputs in the calling
+# workflow:
+# - `package` is the name of the package alone, without `ghcr.io/` and without the organization.
+# - `threshold` is a whole number from 1 to 999999999, without a sign, a space, or a leading zero.
+export LC_ALL=C
+if [[ ! $package =~ ^[a-z0-9][a-z0-9._-]*(/[a-z0-9][a-z0-9._-]*)*$ ]]; then
+    echo "::error::Invalid package name. It must consist of lowercase letters, digits, '.', '_', and '-', in one or more segments separated by '/', and each segment must start with a lowercase letter or a digit."
+    exit 1
+fi
+# The number of digits is limited so that the comparison with the count below cannot overflow.
+if [[ ! $threshold =~ ^[1-9][0-9]{0,8}$ ]]; then
+    echo "::error::Invalid threshold. It must be a positive integer of at most 9 digits."
+    exit 1
+fi
+
+# Runs a command up to 3 times and prints its output only when it succeeds, so that the output of
+# a failed attempt cannot get mixed into the result.
+#
+# Everything that this script runs only reads. A read changes nothing, so running it again is
+# safe, and that takes care of a failure that passes, such as a network error.
+#
+# Why every failure is tried again, also one that cannot pass, such as 404 for a package that does
+# not exist or 403 for a missing permission: telling the two kinds apart would mean reading the
+# error text of `gh` and of `docker`, which have different formats and are not a stable interface.
+# A rule by status code would be wrong in both directions as well: a rate limit is reported as 429
+# and as 403, so "do not try 4xx again" gives up on a failure that passes, and "try 403 again"
+# waits on a missing permission. The price of not telling them apart is 10 seconds before the
+# error.
+#
+# A read that still fails after the last attempt is a situation that this script does not expect.
+# Ending with an error there, and stopping, is the intended behavior.
+retry() {
+    local attempt output
+    for attempt in 1 2 3; do
+        if output=$("$@"); then
+            printf '%s\n' "$output"
+            return 0
+        fi
+        if [[ $attempt -lt 3 ]]; then
+            echo "Attempt ${attempt} of 3 failed. Trying again in 5 seconds." >&2
+            sleep 5
+        fi
+    done
+    return 1
+}
+
+# A package name can contain slashes (e.g., `foo/bar`), which must be URL-encoded in the API path
+versions_path="/orgs/${org}/packages/container/${package//\//%2F}/versions"
+
+# All versions of the package. A version is one manifest: `name` is its digest, and `tags` is
+# empty for a version without a tag.
+#
+# If this fails, check the error of `gh` in the log:
+# - 404: Does the package exist under the organization, and is its name spelled as on GitHub?
+#   GitHub can answer 404 for a package that the token cannot see as well, so check the next
+#   point too.
+# - 401 or 403: Does the calling job have `packages: read`? Does the calling repository have
+#   access to the package in the settings of the package (Manage Actions access)?
+# - A network error or 5xx on all 3 attempts: check https://www.githubstatus.com/ and run the job
+#   again.
+versions=$(retry gh api --paginate "${versions_path}?per_page=100" \
+    --jq '.[] | {id, name, tags: .metadata.container.tags}' | jq --slurp '.')
+
+# A multi-platform image is a tagged index that references the manifests of its platforms and
+# attestations. Each of them is a version of its own without a tag, and it is a part of the image.
+# The API does not tell which versions an index references, so the manifest of every tagged
+# version is read from ghcr.io.
+referenced_file=$(mktemp)
+trap 'rm -f "$referenced_file"' EXIT
+
+# The count is only right if every manifest was read, so a manifest that cannot be read ends the
+# script with an error and without a count. That also happens when the version is deleted after
+# the list was fetched, which delete-ghcr-image does before every push; run the check again then.
+#
+# Why a version that cannot be read is not skipped, and why the list is not fetched again instead:
+# - Skipping it makes the count wrong. The manifests that the skipped version references are not
+#   known then, so they are counted as leftovers although they are in use. An earlier version of
+#   this script did that.
+# - A read fails in the same way for a deleted version, for a missing login, and for a registry
+#   that is down. Skipping on any failure therefore also skips when nothing can be read at all,
+#   and every untagged version is counted. Skipping only a deleted version would mean reading
+#   the error text of `docker`, which is not a stable interface.
+# - Fetching the list again and starting over is not safe from the same thing: a version can be
+#   deleted during the second pass as well, so it needs a limit on the number of passes and still
+#   ends in an error when the limit is reached. It also doubles the requests of a run.
+#
+# A tagged version whose manifest cannot be read is a situation that this script does not expect.
+# Ending with an error there, and stopping without a count, is the intended behavior.
+#
+# If this fails, check the error of `docker` in the log:
+# - An authorization error (401, 403, "failed to authorize"): Is there a step that logs in to
+#   ghcr.io before this one, and can the token of that login pull the package? A public package
+#   needs no login, but a login that is no longer valid makes the read fail for it as well.
+# - "not found": Did a job push to the package while this check ran? delete-ghcr-image deletes
+#   the previous image before a push. Run the check again.
+# - A network error or 5xx on all 3 attempts: check https://www.githubstatus.com/ and run the job
+#   again.
+#
+# Why an index inside an index is not followed: only the manifests that a tagged version references
+# directly are taken as parts of its image. If one of them were an index itself, the manifests that
+# it references would be counted as leftovers although they are in use. An image built by one
+# buildx build is not nested like that. Following it would mean reading every referenced manifest
+# to see what it references, to an unknown depth. That is one request per referenced manifest
+# instead of one per tagged version, and each of those reads can fail and end the script without a
+# count.
+#
+# The digests are put into a variable first. A command that fails inside the word list of `for`
+# does not stop the script, and the loop would then run with an empty list.
+tagged_digests=$(jq -r '.[] | select(.tags | length > 0) | .name' <<< "$versions")
+for digest in $tagged_digests; do
+    manifest=$(retry docker buildx imagetools inspect --raw "ghcr.io/${org}/${package}@${digest}")
+    jq -r '.manifests[]?.digest' <<< "$manifest" >> "$referenced_file"
+done
+
+# A leftover version has no tag and no tagged index references it.
+leftovers=$(jq --compact-output --rawfile referenced "$referenced_file" '
+    ($referenced | split("\n") | map({(.): true}) | add // {}) as $referenced
+    | map(select((.tags | length == 0) and ($referenced[.name] | not)))' <<< "$versions")
+count=$(jq 'length' <<< "$leftovers")
+
+echo "Versions of ${package}: $(jq 'length' <<< "$versions")"
+echo "Tagged versions: $(jq 'map(select(.tags | length > 0)) | length' <<< "$versions")"
+echo "Untagged versions that no tagged version references: ${count}"
+
+if [[ -n $GITHUB_OUTPUT ]]; then
+    echo "count=${count}" >> "$GITHUB_OUTPUT"
+fi
+
+# If this error occurs, the versions that were counted are listed in the log, in the group above
+# the error. Check:
+# - Do the jobs that push to the package call delete-ghcr-image, and do those steps succeed? A
+#   push without it leaves the previous image behind every time.
+# - Did a run of delete-ghcr-image fail in the middle of its deletions? Its log lists the versions
+#   that it was about to delete.
+# - Were the versions already there before delete-ghcr-image was introduced? It only deletes the
+#   image of the tag that is pushed next, not what was left behind earlier.
+# - Is the threshold too low for what the package normally has?
+# A version in the list can be deleted by hand on the page of the package on GitHub.
+if [[ $count -ge $threshold ]]; then
+    echo "::group::Untagged versions that no tagged version references"
+    jq -r '.[] | "\(.id) \(.name)"' <<< "$leftovers"
+    echo "::endgroup::"
+    echo "::error::${package} has ${count} untagged versions that no tagged version references. The threshold is ${threshold}."
+    exit 1
+fi
