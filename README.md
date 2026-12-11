@@ -30,7 +30,7 @@ jobs:
 | Input | Description |
 |---|---|
 | `package` | Name of the ghcr.io package (container image), for example `scalardl-ledger`. |
-| `tag` | Tag of the image to delete, for example `4.0.0-SNAPSHOT`. |
+| `tag` | Tag of the image to delete, for example `4.0.0-SNAPSHOT`. It must end with `-SNAPSHOT`; any other tag fails the step, so that the tag of a release is not deleted by mistake. |
 
 The action uses `GITHUB_TOKEN`: the calling job must have `packages: write`, and the calling repository must have the Admin role in the settings of the package (Manage Actions access). The job must be logged in to ghcr.io before this step.
 

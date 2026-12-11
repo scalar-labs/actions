@@ -48,7 +48,9 @@ name: Delete a ghcr.io image by tag
 # - Reading the list of versions and reading the manifest are tried up to 3 times, with 5 seconds
 #   in between. They change nothing, so running them again is safe. A deletion is not tried
 #   again.
-# - The step fails in all of these cases, and nothing is deleted in the first four:
+# - The step fails in all of these cases, and nothing is deleted in the first five:
+#   - The tag does not end with `-SNAPSHOT`. Only a snapshot tag is deleted, so that the tag of
+#     a release that is passed by mistake is not.
 #   - The package is not found; see "Using the action with a new package" below.
 #   - The list of versions or the manifest cannot be read.
 #   - The version of the tag has other tags as well. Deleting a version removes all of its tags.
@@ -120,7 +122,7 @@ inputs:
     description: 'Name of the ghcr.io package (container image) under the `scalar-labs` organization, for example `scalardl-ledger`.'
     required: true
   tag:
-    description: 'Tag of the image to delete, for example `4.0.0-SNAPSHOT`.'
+    description: 'Tag of the image to delete, for example `4.0.0-SNAPSHOT`. It must end with `-SNAPSHOT`.'
     required: true
 
 runs:

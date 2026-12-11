@@ -38,6 +38,20 @@ if [[ ! $tag =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]]; then
     exit 1
 fi
 
+# Only a snapshot tag is deleted. A snapshot tag is pushed again and again, and its previous image
+# is not needed. Any other tag, such as the tag of a release, is pushed once and must stay. This
+# stops a caller that passes the version of a release by mistake, for example a workflow that also
+# runs on the commit of a release and has no condition on the version.
+#
+# If this error occurs, nothing is deleted. Check the calling workflow:
+# - Is the value of the `tag` input the one that was intended?
+# - Does the step run for a version that is not a snapshot? Put a condition on the step, or on the
+#   job, so that it only runs for a snapshot version.
+if [[ $tag != *-SNAPSHOT ]]; then
+    echo "::error::Invalid tag. It must end with '-SNAPSHOT'. Nothing is deleted."
+    exit 1
+fi
+
 # Runs a command up to 3 times and prints its output only when it succeeds, so that the output of
 # a failed attempt cannot get mixed into the result.
 #
