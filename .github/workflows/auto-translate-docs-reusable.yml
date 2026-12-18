@@ -43,7 +43,7 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           claude_args: |
-            --model claude-sonnet-4-6
+            --model claude-sonnet-5-5
             --allowedTools "View,Edit,Glob,Grep,Bash(git:*),Bash(mkdir:*),Bash(gh:*),Bash(cat:*)"
           trigger_phrase: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && '' || 'auto-translate' }}
           prompt: |
@@ -112,7 +112,7 @@ jobs:
 
             ## Claude usage tracking
             When generating translations, keep track of:
-            - The Claude model being used (for example, "Claude 4 Opus", "Claude 3.5 Sonnet", "Claude 3 Haiku", etc.).
+            - The Claude model being used (for example, "Claude Opus 5.5", "Claude Sonnet 5.5", "Claude Haiku 5.5", etc.).
             - The approximate token count used for the translation task.
             - Include this information in the GitHub-flavored admonition note.
 
